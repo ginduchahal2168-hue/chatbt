@@ -1,55 +1,43 @@
-# NearChat – Native Android Project (Kotlin + Jetpack Compose)
+# NearChat native Android build and test
 
-## What Works Over Bluetooth-Only vs What Needs Wi-Fi Direct / Hotspot
+Use JDK 17, the Android SDK Platform 35, and the repository's Gradle 8.9 wrapper. Android Studio may configure the SDK through `local.properties`. For terminal builds set `JAVA_HOME` and `ANDROID_HOME`.
 
-| Feature | Bluetooth-Only (No Wi-Fi Direct/IP) | Wi-Fi Direct / Local Hotspot |
-|---|---|---|
-| Discovery & Pairing (`P2P_CLUSTER`, auth digits) | **Yes** (BLE + Bluetooth) | **Yes** (faster peer discovery) |
-| Encrypted 1-to-1 Text Chat (X25519 + AES-256-GCM) | **Yes** | **Yes** |
-| Encrypted Files, Photos, Voice Notes (`<= 25 MB`) | **Yes** (via Nearby `Payload.Type.FILE` + encrypted `FILE_META`) | **Yes** (higher throughput) |
-| Offline Voice Calls (8 kHz IMA-ADPCM E2EE) | **Yes** (runs directly over Nearby bytes — no IP needed) | **Yes** (uses encrypted UDP when same group/subnet TCP reachability passes; auto-falls back to Nearby after 3s if no UDP arrives) |
-| Live Video Calls (CameraX + H.264 E2EE) | **No** (Bluetooth bandwidth insufficient) | **Yes** (requires confirmed Wi-Fi Direct group or shared LAN + TCP reachability probe on port 50102) |
-| Multi-Hop Mesh Relay + ACK-Confirmed Store-and-Forward | **Yes** | **Yes** |
-
-## Build & CI Status (Honest Verification Breakdown)
-- **Successfully Validated in Sandbox**:
-  - GitHub Actions workflow syntax & 4-secret check verified in `/.github/workflows/android.yml`.
-  - Gradle 8.9 wrapper verified (`gradlew` executable `100755`, `gradle-wrapper.jar` + `gradle-wrapper.properties` present).
-  - Static grep audit confirmed zero `Log.` calls, zero `InetAddress.isReachable()` calls, and zero modifications to web `/src/`.
-  - Applet workspace check (`compile_applet` / `lint_applet`) executed cleanly.
-- **Not Executed Locally in Sandbox (Requires Android SDK 35 + JDK 17)**:
-  - Kotlin compilation (`./gradlew compileDebugKotlin`), JUnit unit tests (`./gradlew testDebugUnitTest`), debug/release APK (`./gradlew assembleDebug`, `assembleRelease`), and AAB (`bundleRelease`) could not run locally because this Linux container has no JDK or Android SDK installed.
-  - Emulator testing and physical two-device / three-device testing have **not** been performed in this sandbox; run them via Android Studio or GitHub Actions CI.
-
-## Local Build Commands (Android Studio / Terminal)
 ```bash
 cd android-app
-chmod +x gradlew
-./gradlew clean testDebugUnitTest assembleDebug
-```
-Debug APK output path (once built locally or downloaded from CI artifact `nearchat-debug-apk`):
-`android-app/app/build/outputs/apk/debug/app-debug.apk`
-
-Optional signed release APK & Play Bundle (all 4 secrets/env vars required; never commit keystores):
-```bash
-export NEARCHAT_KEYSTORE_PATH=/path/to/release.keystore
-export NEARCHAT_KEYSTORE_PASSWORD=...
-export NEARCHAT_KEY_ALIAS=...
-export NEARCHAT_KEY_PASSWORD=...
-./gradlew assembleRelease bundleRelease
+bash ./gradlew clean
+bash ./gradlew lintDebug
+bash ./gradlew testDebugUnitTest
+bash ./gradlew assembleDebug
+bash ./gradlew assembleRelease
+bash ./gradlew bundleRelease
 ```
 
-## V3 Security & Architecture Fixes
-1. **Wi-Fi Direct Matching & Group Sync (`WifiDirectFallbackTransport`, `CallManager`)**:
-   - Registers Wi-Fi Direct DNS-SD local service (`_nearchat._tcp`) carrying NearChat `deviceId` so peers match reliably on Android 10–15 even when `deviceAddress` is redacted (`02:00:00:00:00:00`).
-   - Validates MAC addresses strictly, never assumes Nearby endpoint ID or BT MAC is a Wi-Fi Direct MAC, and verifies both phones share the same `groupFormed` + `groupOwnerIp` before IP calling.
-2. **Application-Level TCP Reachability (`WifiDirectFallbackTransport`)**:
-   - Replaced ICMP `InetAddress.isReachable()` with a temporary TCP handshake (`NC_PROBE` -> `NC_OK`) on port `50102` with explicit timeouts and socket cleanup.
-3. **Granular Call Media Stages (`CallManager`, `VoiceCallEngine`, `VideoCallEngine`, `CallScreen`)**:
-   - Separated `CallStatus.CONNECTING_MEDIA` from `CallStatus.ACTIVE` and tracked 7 real media stages (`signalingConnected`, `voiceTransportConnected`, `audioCaptureInitialized`, `remoteAudioReceived`, `videoTcpConnected`, `videoDecoderInitialized`, `firstVideoFrameRendered`).
-4. **Encrypted File Transfer (`ChatRepository`, `NearChatViewModel`)**:
-   - Encrypted `FILE_META` inner payload (`fileName`, `fileSize`, `mimeType`, `sha256`, `kind`, `conversationId`) with AES-256-GCM + AAD, enforced 25 MB limit, extracted real URI display names/MIME types, and cleaned temporary files on completion/cancel/failure.
-5. **ACK-Confirmed Message Delivery (`NearChatDatabase` v5, `ChatRepository`, `ChatScreen`)**:
-   - Added `MessageDeliveryStatus.QUEUED`, `MIGRATION_4_5`, monotonic `DeliveryStatusTransitions`, sender-validated `ACK_DELIVERED`/`ACK_READ`, duplicate ACK protection, and exponential-backoff retry worker keeping unacked packets in `pending_packets` until true destination ACK.
-6. **GitHub Actions CI (`/.github/workflows/android.yml`)**:
-   - Requires all 4 signing secrets (`HAS_SIGNING_SECRETS`) before building/uploading signed `app-release.apk` and `app-release.aab`; keeps unsigned release compilation isolated (`continue-on-error: true`) and never labeled as signed.
+| Output | Path relative to `android-app/` |
+| --- | --- |
+| Debug APK | `app/build/outputs/apk/debug/app-debug.apk` |
+| Unsigned release APK | `app/build/outputs/apk/release/app-release-unsigned.apk` |
+| Signed release APK | `app/build/outputs/apk/release/app-release.apk` |
+| Release bundle | `app/build/outputs/bundle/release/app-release.aab` |
+| Android Lint | `app/build/reports/lint-results-debug.html` |
+| Unit test HTML and XML | `app/build/reports/tests/testDebugUnitTest/` and `app/build/test-results/testDebugUnitTest/` |
+
+Debug builds use the Android debug signing key. Local releases are unsigned unless the keystore path, store password, key alias, and key password are provided through `NEARCHAT_KEYSTORE_PATH`, `NEARCHAT_KEYSTORE_PASSWORD`, `NEARCHAT_KEY_ALIAS`, and `NEARCHAT_KEY_PASSWORD`. An unsigned APK requires signing before installation. CI uses the same secret names, with `NEARCHAT_KEYSTORE_B64` in place of the path. The Android workflow checks the generated packages and publishes them with SHA-256 manifests, Gradle logs, and test reports.
+
+## Source behavior
+
+- Discovery and pairing use Google Play services Nearby Connections in `P2P_CLUSTER` mode. Nearby negotiates the available Bluetooth and Wi-Fi transports. Trusted peers can reconnect automatically when rediscovered.
+- Private chat uses X25519-derived AES-GCM keys. On exhaustion, an outgoing text stays in the outbox for long-press **Retry**. Delivery and read statuses require authenticated acknowledgements. The ACK sequence and receive window live in the app's private Room database.
+- Direct attachments use authenticated encryption for both metadata and file bytes. The receiver checks size and SHA-256 before saving the file and acknowledging delivery. An unconfirmed attachment with a retained local copy can be retried by long-pressing the failed message.
+- Mesh forwarding relays eligible packets with bounded TTL and duplicate suppression. Test with two established peer keys and an intermediate handset.
+- Call signaling is authenticated and requires the updated app on both call participants. Voice uses encrypted IMA-ADPCM over Nearby or an available UDP path. Video uses CameraX and encrypted H.264 over TCP, requires an authenticated TCP challenge-response on port 50102, and reports video connected after a remote frame renders. A failed video path can fall back to voice.
+
+## Physical device checks
+
+1. Install the same debug APK on two devices with Google Play services using `adb install -r app/build/outputs/apk/debug/app-debug.apk`. Allow Nearby/Bluetooth permissions, enable Bluetooth and Wi-Fi, and disconnect internet access. On older Android versions, enable location for discovery. Compare the displayed pairing digits and verify the safety fingerprints on both devices.
+2. Send a private message, then open the peer conversation and confirm that the sender shows **Delivered** and then **Read**. Turn radios off, queue a message, reopen the app, and restore radios. Confirm trusted reconnection and delivery without a duplicate bubble. On an exhausted outgoing message, long-press it and select **Retry**.
+3. Transfer a known photo or document up to 25 MB. Compare the original and received SHA-256 using test copies of both files. Interrupt a second transfer and verify it stays unconfirmed until a verified transfer is completed.
+4. Grant microphone and camera permissions. Test bidirectional voice over Nearby, then video on a shared LAN or Wi-Fi Direct. Confirm that video status follows the first remote frame, test voice fallback with the video route unavailable, then check microphone, camera, and notification cleanup after hanging up.
+5. Establish the sender and recipient's keys in a three-device setup. Move the sender and recipient beyond direct range while the relay remains connected to both. Confirm relay hop information and an authenticated ACK back to the sender.
+6. Repeat permission denial and restore flows on Android 12 and Android 14 or 15. Check discovery, lock-screen call notification, background restrictions, and the active foreground-service types for voice and video.
+
+Gradle checks cover compilation, lint, JVM tests, and packaging. Radio behavior, permission prompts, and media interoperability require the device checks above.

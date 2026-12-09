@@ -191,10 +191,21 @@ class NearChatViewModel @Inject constructor(
             }
 
             val safeName = ChatRepository.sanitizeFileName(displayName)
-            val temp = File(context.cacheDir, "send_${System.currentTimeMillis()}_$safeName")
+            val tempDir = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "send_").toFile()
+            val temp = File(tempDir, safeName)
             try {
                 context.contentResolver.openInputStream(uri)?.use { input ->
-                    temp.outputStream().use { out -> input.copyTo(out) }
+                    temp.outputStream().use { out ->
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        var totalBytes = 0L
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            totalBytes += count
+                            require(totalBytes <= ChatRepository.MAX_FILE_BYTES) { "File exceeds 25 MB offline transfer limit" }
+                            out.write(buffer, 0, count)
+                        }
+                    }
                 } ?: run {
                     _toastMessage.tryEmit("Unable to open selected file")
                     return@launch
@@ -205,6 +216,7 @@ class NearChatViewModel @Inject constructor(
                 _toastMessage.tryEmit("Unable to read file: ${e.message}")
             } finally {
                 temp.delete()
+                tempDir.delete()
             }
         }
     }
@@ -213,6 +225,14 @@ class NearChatViewModel @Inject constructor(
         viewModelScope.launch {
             val res = repository.sendFileAttachment(convId, file, kind)
             res.onFailure { _toastMessage.tryEmit(it.message ?: "Attachment send failed") }
+        }
+    }
+
+    fun retryMessage(messageId: String) {
+        viewModelScope.launch {
+            repository.retryMessage(messageId).onFailure {
+                _toastMessage.tryEmit(it.message ?: "Retry failed")
+            }
         }
     }
 

@@ -23,6 +23,7 @@ sealed class TransportEvent {
     data class Disconnected(val endpointId: String) : TransportEvent()
     data class BytesReceived(val endpointId: String, val bytes: ByteArray) : TransportEvent()
     data class FileProgress(val endpointId: String, val payloadId: Long, val progress: Float) : TransportEvent()
+    data class FileFinished(val payloadId: Long, val succeeded: Boolean) : TransportEvent()
     data class FileReceived(val endpointId: String, val payloadId: Long, val file: File) : TransportEvent()
     data class StreamReceived(val endpointId: String, val payloadId: Long, val stream: InputStream) : TransportEvent()
     data class Error(val message: String) : TransportEvent()

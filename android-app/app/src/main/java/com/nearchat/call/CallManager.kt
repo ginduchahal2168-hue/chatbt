@@ -284,7 +284,7 @@ class CallManager @Inject constructor(
             return "Peer is not connected over Nearby link"
         }
 
-        if (!elevateForegroundService()) {
+        if (!elevateForegroundService(effectiveVideo)) {
             wifiDirect.stopReachabilityProbeResponder()
             return "Cannot start call: foreground service blocked by OS restrictions."
         }
@@ -323,7 +323,7 @@ class CallManager @Inject constructor(
             rejectIncomingCallWithReason("Camera permission denied")
             return
         }
-        if (!elevateForegroundService()) {
+        if (!elevateForegroundService(current.isVideo)) {
             rejectIncomingCallWithReason("Foreground call service blocked by Android")
             return
         }
@@ -954,10 +954,11 @@ class CallManager @Inject constructor(
     private fun hasCameraPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
-    private fun elevateForegroundService(): Boolean {
+    private fun elevateForegroundService(isVideo: Boolean): Boolean {
         return try {
             val intent = Intent(context, NearChatForegroundService::class.java).apply {
                 action = NearChatForegroundService.ACTION_ELEVATE_CALL
+                putExtra(NearChatForegroundService.EXTRA_VIDEO, isVideo)
             }
             ContextCompat.startForegroundService(context, intent)
             true
@@ -1014,6 +1015,7 @@ class CallManager @Inject constructor(
             .setContentText(callerName)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setContentIntent(pending)
             .setFullScreenIntent(pending, true)
             .setOngoing(true)
             .build()

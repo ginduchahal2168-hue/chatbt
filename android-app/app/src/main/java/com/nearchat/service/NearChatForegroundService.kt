@@ -29,6 +29,7 @@ class NearChatForegroundService : Service() {
         const val NOTIFICATION_ID = 1001
         const val ACTION_START_MESH = "com.nearchat.START_MESH"
         const val ACTION_ELEVATE_CALL = "com.nearchat.ELEVATE_CALL"
+        const val EXTRA_VIDEO = "video"
         const val ACTION_STOP = "com.nearchat.STOP"
     }
 
@@ -40,13 +41,18 @@ class NearChatForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                serviceScope.launch { repository.stopNearbyRadio() }
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                serviceScope.launch {
+                    try {
+                        repository.stopNearbyRadio()
+                    } finally {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf(startId)
+                    }
+                }
                 return START_NOT_STICKY
             }
             ACTION_ELEVATE_CALL -> {
-                val started = startTypedForeground(includeMedia = true)
+                val started = startTypedForeground(includeMedia = true, includeCamera = intent.getBooleanExtra(EXTRA_VIDEO, false))
                 if (!started) {
                     stopSelf()
                     return START_NOT_STICKY
@@ -65,7 +71,7 @@ class NearChatForegroundService : Service() {
         return START_STICKY
     }
 
-    private fun startTypedForeground(includeMedia: Boolean): Boolean {
+    private fun startTypedForeground(includeMedia: Boolean, includeCamera: Boolean = false): Boolean {
         if (!hasConnectedDevicePermission()) {
             repository.reportServiceError(
                 "Nearby service cannot start: Bluetooth/Nearby permissions are missing."
@@ -74,7 +80,7 @@ class NearChatForegroundService : Service() {
         }
 
         val notification = NotificationCompat.Builder(this, NearChatApp.CHANNEL_MESH_SERVICE)
-            .setContentTitle(if (includeMedia) "NearChat Encrypted Call Active" else "NearChat Offline P2P Active")
+            .setContentTitle(if (includeMedia) "NearChat call service" else "NearChat Offline P2P Active")
             .setContentText("Running locally without internet")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
@@ -92,7 +98,7 @@ class NearChatForegroundService : Service() {
             } else {
                 repository.reportServiceError("Microphone permission denied — call service degraded.")
             }
-            if (hasCam) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            if (includeCamera && hasCam) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         }
 
         return try {

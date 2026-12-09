@@ -11,6 +11,7 @@ import com.nearchat.data.db.MIGRATION_1_2
 import com.nearchat.data.db.MIGRATION_2_3
 import com.nearchat.data.db.MIGRATION_3_4
 import com.nearchat.data.db.MIGRATION_4_5
+import com.nearchat.data.db.MIGRATION_5_6
 import com.nearchat.data.db.NearChatDao
 import com.nearchat.data.db.NearChatDatabase
 import com.nearchat.data.nearby.NearbyTransportManager
@@ -51,7 +52,7 @@ object AppModule {
             NearChatDatabase::class.java,
             "nearchat_offline.db"
         )
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
             .build()
 
     @Provides

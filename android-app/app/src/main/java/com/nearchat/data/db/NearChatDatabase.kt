@@ -122,6 +122,14 @@ data class PendingPacketEntity(
     val sentOverWire: Boolean = false
 )
 
+@Entity(tableName = "ack_states")
+data class AckStateEntity(
+    @PrimaryKey val conversationId: String,
+    val highestIncoming: Long = 0,
+    val incomingMask: Long = 0,
+    val lastOutgoing: Long = 0
+)
+
 @Entity(tableName = "calls")
 data class CallLogEntity(
     @PrimaryKey val id: String,
@@ -160,6 +168,9 @@ interface NearChatDao {
 
     @Query("UPDATE conversations SET unreadCount = 0 WHERE id = :convId")
     suspend fun markConversationRead(convId: String)
+
+    @Query("UPDATE conversations SET lastMessageStatus = :status WHERE id = :convId AND lastMessageAt = :timestamp")
+    suspend fun updatePreviewStatus(convId: String, timestamp: Long, status: MessageDeliveryStatus)
 
     @Query("DELETE FROM conversations WHERE id = :convId")
     suspend fun deleteConversation(convId: String)
@@ -206,13 +217,28 @@ interface NearChatDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPeer(peer: PeerEntity)
 
+    @Query("UPDATE peers SET nextOutgoingSeq = :next WHERE deviceId = :peerId")
+    suspend fun updateOutgoingMessageSequence(peerId: String, next: Long)
+
     @Query("UPDATE peers SET connected = 0, outOfRange = 1, isTyping = 0")
     suspend fun resetAllPeersDisconnected()
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun enqueuePendingPacket(packet: PendingPacketEntity)
 
-    @Query("SELECT * FROM pending_packets WHERE targetDeviceId = :targetDeviceId ORDER BY createdAt ASC")
+    @Query("SELECT * FROM ack_states WHERE conversationId = :conversationId")
+    suspend fun getAckState(conversationId: String): AckStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveAckState(state: AckStateEntity)
+
+    @Query("DELETE FROM ack_states")
+    suspend fun clearAckStates()
+
+    @Query("SELECT * FROM pending_packets WHERE packetId = :packetId")
+    suspend fun getPendingPacket(packetId: String): PendingPacketEntity?
+
+    @Query("SELECT * FROM pending_packets WHERE targetDeviceId = :targetDeviceId AND nextRetryAt < 9223372036854775807 ORDER BY createdAt ASC")
     suspend fun getPendingPacketsForTarget(targetDeviceId: String): List<PendingPacketEntity>
 
     @Query("SELECT * FROM pending_packets WHERE nextRetryAt <= :nowMs ORDER BY createdAt ASC")
@@ -221,7 +247,7 @@ interface NearChatDao {
     @Query("DELETE FROM pending_packets WHERE packetId = :packetId")
     suspend fun removePendingPacket(packetId: String)
 
-    @Query("SELECT COUNT(*) FROM pending_packets")
+    @Query("SELECT COUNT(*) FROM pending_packets WHERE nextRetryAt < 9223372036854775807")
     fun observePendingCount(): Flow<Int>
 
     @Query("SELECT * FROM calls ORDER BY startedAt DESC")
@@ -288,16 +314,27 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
     }
 }
 
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS ack_states (" +
+                "conversationId TEXT NOT NULL PRIMARY KEY, highestIncoming INTEGER NOT NULL, " +
+                "incomingMask INTEGER NOT NULL, lastOutgoing INTEGER NOT NULL)"
+        )
+    }
+}
+
 @Database(
     entities = [
         PeerEntity::class,
         ConversationEntity::class,
         MessageEntity::class,
         PendingPacketEntity::class,
+        AckStateEntity::class,
         CallLogEntity::class,
         MeshLogEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 @TypeConverters(NearChatTypeConverters::class)

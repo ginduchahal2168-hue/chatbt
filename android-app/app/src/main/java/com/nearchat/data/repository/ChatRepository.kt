@@ -1,6 +1,7 @@
 package com.nearchat.data.repository
 
 import android.content.Context
+import androidx.room.withTransaction
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import com.nearchat.data.audio.VoiceCallEngine
@@ -17,6 +18,8 @@ import com.nearchat.domain.mesh.MeshRouter
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -105,7 +108,7 @@ enum class RetryDecision {
 @Singleton
 class ChatRepository @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val dao: NearChatDao,
+    private val database: NearChatDatabase,
     private val dataStore: DataStore<Preferences>,
     private val transport: TransportManager,
     private val meshRouter: MeshRouter,
@@ -341,6 +344,8 @@ class ChatRepository @Inject constructor(
             }.getOrNull() ?: return null
 
             val inner = runCatching { JSONObject(String(plainBytes, Charsets.UTF_8)) }.getOrNull() ?: return null
+            val sha256 = inner.optString("sha256")
+            if (!sha256.matches(Regex("[0-9a-f]{64}"))) return null
             val fileSize = inner.optLong("fileSize", -1L)
             if (!isValidIncomingFileSize(fileSize)) return null
 
@@ -352,7 +357,7 @@ class ChatRepository @Inject constructor(
                 mimeType = inner.optString("mimeType", "application/octet-stream").take(120),
                 kind = inner.optString("kind", "document"),
                 transferId = transferId,
-                sha256 = inner.optString("sha256"),
+                sha256 = sha256,
                 fileSize = fileSize,
                 timestampMs = timestampMs,
                 metaMessageId = metaMessageId
@@ -361,20 +366,21 @@ class ChatRepository @Inject constructor(
         }
     }
 
+    private val dao = database.dao()
+    private val deliveryMutex = Mutex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val endpointToDeviceId = ConcurrentHashMap<String, String>()
     private val deviceToEndpointId = ConcurrentHashMap<String, String>()
     private val connectedEndpoints = ConcurrentHashMap.newKeySet<String>()
-    private val pendingOutgoingFiles = ConcurrentHashMap<Long, File>()
-    private val pendingIncomingMeta = ConcurrentHashMap<Long, IncomingFileMeta>()
-    private val pendingUnmatchedFiles = ConcurrentHashMap<Long, Pair<Long, File>>()
+    private data class OutgoingFile(val messageId: String, val tempFile: File)
+
+    private val pendingOutgoingFiles = ConcurrentHashMap<Long, OutgoingFile>()
+    private val pendingIncomingMeta = ConcurrentHashMap<Pair<String, Long>, IncomingFileMeta>()
+    private val pendingUnmatchedFiles = ConcurrentHashMap<Pair<String, Long>, Pair<Long, File>>()
     private val roomReplayWindows = ConcurrentHashMap<String, Pair<Long, Long>>()
     private val roomShareReplayWindows = ConcurrentHashMap<String, Pair<Long, Long>>()
-    private val ackReplayWindows = ConcurrentHashMap<String, Pair<Long, Long>>()
-    private val ackOutgoingSeq = ConcurrentHashMap<String, Long>()
     private val roomOutgoingSeq = ConcurrentHashMap<String, Long>()
     private val everyoneRateLimiter = ConcurrentHashMap<String, MutableList<Long>>()
-    private val ackedDeliveryIds = ConcurrentHashMap.newKeySet<String>()
 
     private val _pendingAuthDialog = MutableStateFlow<PendingAuthDialog?>(null)
     val pendingAuthDialog: StateFlow<PendingAuthDialog?> = _pendingAuthDialog.asStateFlow()
@@ -591,6 +597,7 @@ class ChatRepository @Inject constructor(
         val existing = dao.getMessage(msgId) ?: return
         if (!DeliveryStatusTransitions.canAdvance(existing.status, nextStatus)) return
         dao.updateMessageStatus(msgId, nextStatus)
+        dao.updatePreviewStatus(existing.conversationId, existing.timestamp, nextStatus)
     }
 
     suspend fun sendTextMessage(
@@ -598,7 +605,8 @@ class ChatRepository @Inject constructor(
         text: String,
         replyToId: String? = null,
         replyToSnippet: String? = null,
-        forwardedFrom: String? = null
+        forwardedFrom: String? = null,
+        existingRoomMessageId: String? = null
     ): Result<Unit> {
         val prof = profileFlow.first()
         if (prof.deviceId.isBlank()) return Result.failure(IllegalStateException("Profile not initialized"))
@@ -607,7 +615,7 @@ class ChatRepository @Inject constructor(
 
         val conv = dao.getConversation(conversationId)
         val isRoom = conversationId.startsWith("room:") || (conv?.isRoom == true)
-        val msgId = UUID.randomUUID().toString()
+        val msgId = existingRoomMessageId?.takeIf { isRoom } ?: UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val expiresAt = if (prof.disappearingTimerSec > 0) now + prof.disappearingTimerSec * 1000L else null
 
@@ -626,7 +634,14 @@ class ChatRepository @Inject constructor(
             val peerPubB64 = peer.publicKeyB64
                 ?: return Result.failure(IllegalStateException("Encryption error: Peer X25519 key not exchanged yet. Wait for handshake or reconnect."))
 
-            val seq = peer.nextOutgoingSeq.coerceAtLeast(1L)
+            if (peer.blocked) return Result.failure(IllegalStateException("Peer is blocked"))
+            val seq = database.withTransaction {
+                val current = dao.getPeer(peer.deviceId)
+                    ?: return@withTransaction null
+                val next = current.nextOutgoingSeq.coerceAtLeast(1L)
+                dao.updateOutgoingMessageSequence(peer.deviceId, Math.addExact(next, 1L))
+                next
+            } ?: return Result.failure(IllegalStateException("Peer record not found"))
             val box: EncryptedPayloadBox = try {
                 val myKeys = crypto.getOrCreateIdentity()
                 val aesKey = crypto.derivePeerAesKey(
@@ -639,8 +654,6 @@ class ChatRepository @Inject constructor(
             } catch (e: Exception) {
                 return Result.failure(IllegalStateException("Encryption failed: ${e.message}. Private message was NOT sent."))
             }
-
-            dao.upsertPeer(peer.copy(nextOutgoingSeq = seq + 1))
 
             val payloadJson = JSONObject().apply {
                 put("ciphertextB64", box.ciphertextB64)
@@ -660,7 +673,6 @@ class ChatRepository @Inject constructor(
                 payloadJson = payloadJson
             )
 
-            val isOnline = peer.connected && peer.endpointId != null && connectedEndpoints.contains(peer.endpointId)
             val entity = MessageEntity(
                 id = msgId,
                 conversationId = conversationId,
@@ -682,41 +694,24 @@ class ChatRepository @Inject constructor(
                 seqNumber = seq,
                 expiresAt = expiresAt
             )
-            dao.insertMessage(entity)
-            updateConvPreview(conversationId, peer.displayName, false, cleanText, now, MessageDeliveryStatus.QUEUED)
-
-            // Keep packet in pending_packets until true ACK_DELIVERED arrives from recipient
-            var transmitted = false
-            if (isOnline && peer.endpointId != null) {
-                transmitted = runCatching {
-                    meshRouter.markAndCheckDuplicate(msgId)
-                    transport.sendBytes(peer.endpointId, wire.toJsonBytes())
-                    true
-                }.getOrDefault(false)
-            } else if (connectedEndpoints.isNotEmpty()) {
-                meshRouter.markAndCheckDuplicate(msgId)
-                broadcastToConnectedEndpoints(wire.toJsonBytes())
+            deliveryMutex.withLock {
+                database.withTransaction {
+                    dao.insertMessage(entity)
+                    updateConvPreview(conversationId, peer.displayName, false, cleanText, now, MessageDeliveryStatus.QUEUED)
+                    dao.enqueuePendingPacket(
+                        PendingPacketEntity(
+                            packetId = msgId,
+                            targetDeviceId = peer.deviceId,
+                            wireJson = wire.toJsonString(),
+                            createdAt = now,
+                            maxRetries = DEFAULT_MAX_RETRIES
+                        )
+                    )
+                }
             }
-
-            if (transmitted) {
-                advanceMessageStatus(msgId, MessageDeliveryStatus.SENT)
-                updateConvPreview(conversationId, peer.displayName, false, cleanText, now, MessageDeliveryStatus.SENT)
-            }
-
-            dao.enqueuePendingPacket(
-                PendingPacketEntity(
-                    packetId = msgId,
-                    targetDeviceId = peer.deviceId,
-                    wireJson = wire.toJsonString(),
-                    createdAt = now,
-                    retryCount = 0,
-                    lastAttemptAt = if (transmitted) now else 0L,
-                    nextRetryAt = now + computeRetryBackoffMs(0),
-                    maxRetries = DEFAULT_MAX_RETRIES,
-                    sentOverWire = transmitted
-                )
-            )
+            processDuePendingRetries(now)
             return Result.success(Unit)
+
         } else {
             if (conv?.roomLocked == true) {
                 return Result.failure(IllegalStateException("This private room is password-locked. Unlock it first."))
@@ -743,7 +738,12 @@ class ChatRepository @Inject constructor(
                 timestampMs = now,
                 payloadJson = payloadJson
             )
-            val initialStatus = if (connectedEndpoints.isNotEmpty()) MessageDeliveryStatus.SENT else MessageDeliveryStatus.QUEUED
+            meshRouter.markAndCheckDuplicate(msgId)
+            val initialStatus = if (broadcastToConnectedEndpoints(wire.toJsonBytes())) {
+                MessageDeliveryStatus.SENT
+            } else {
+                MessageDeliveryStatus.FAILED
+            }
             val entity = MessageEntity(
                 id = msgId,
                 conversationId = conversationId,
@@ -767,11 +767,8 @@ class ChatRepository @Inject constructor(
             )
             dao.insertMessage(entity)
             updateConvPreview(conversationId, conv?.title ?: "Nearby Room", true, cleanText, now, initialStatus)
-            meshRouter.markAndCheckDuplicate(msgId)
-            if (connectedEndpoints.isNotEmpty()) {
-                broadcastToConnectedEndpoints(wire.toJsonBytes())
-            }
-            return Result.success(Unit)
+            return if (initialStatus == MessageDeliveryStatus.SENT) Result.success(Unit)
+            else Result.failure(IllegalStateException("No room message was transmitted. Retry when peers are connected."))
         }
     }
 
@@ -797,10 +794,21 @@ class ChatRepository @Inject constructor(
         file: File,
         kind: String,
         mimeType: String = "application/octet-stream"
+    ): Result<Unit> = deliveryMutex.withLock {
+        sendAttachment(conversationId, file, kind, mimeType, UUID.randomUUID().toString())
+    }
+
+    private suspend fun sendAttachment(
+        conversationId: String,
+        file: File,
+        kind: String,
+        mimeType: String,
+        msgId: String
     ): Result<Unit> {
         val prof = profileFlow.first()
         val peer = dao.getPeer(conversationId)
             ?: return Result.failure(IllegalStateException("Direct peer required for encrypted file transfer"))
+        if (peer.blocked) return Result.failure(IllegalStateException("Peer is blocked"))
         val endpointId = peer.endpointId
         if (endpointId == null || !connectedEndpoints.contains(endpointId)) {
             return Result.failure(IllegalStateException("Peer must be connected directly to transfer files"))
@@ -815,11 +823,17 @@ class ChatRepository @Inject constructor(
             return Result.failure(IllegalArgumentException("File exceeds 25 MB offline transfer limit"))
         }
 
+        val storedFile = File(File(context.filesDir, "outgoing/$msgId"), sanitizeFileName(file.name))
         var encTempFile: File? = null
         var payloadId: Long = -1L
         return try {
-            val safeName = sanitizeFileName(file.name)
-            val plainBytes = file.readBytes()
+            if (file != storedFile) {
+                storedFile.parentFile?.mkdirs()
+                file.copyTo(storedFile, overwrite = true)
+            }
+            val safeName = storedFile.name
+            val plainBytes = storedFile.readBytes()
+            require(isValidIncomingFileSize(plainBytes.size.toLong())) { "Invalid attachment size" }
             val sha256 = crypto.sha256HexBytes(plainBytes)
             val transferId = UUID.randomUUID().toString()
             val fileAad = "FILE|${prof.deviceId}|${peer.deviceId}|$transferId|$sha256".toByteArray(Charsets.UTF_8)
@@ -837,9 +851,44 @@ class ChatRepository @Inject constructor(
             }
             encTempFile = tempEnc
 
+            val startedAt = System.currentTimeMillis()
+            database.withTransaction {
+                dao.insertMessage(
+                    MessageEntity(
+                        id = msgId,
+                        conversationId = conversationId,
+                        senderId = prof.deviceId,
+                        senderName = effectiveName(prof),
+                        recipientId = peer.deviceId,
+                        kind = kind,
+                        text = safeName,
+                        attachmentPath = storedFile.absolutePath,
+                        attachmentName = safeName,
+                        replyToId = null,
+                        replyToSnippet = null,
+                        forwardedFrom = null,
+                        timestamp = startedAt,
+                        status = MessageDeliveryStatus.QUEUED,
+                        isRelayed = false,
+                        hopCount = 0,
+                        encrypted = true,
+                        seqNumber = startedAt,
+                        expiresAt = null
+                    )
+                )
+                dao.enqueuePendingPacket(
+                    PendingPacketEntity(
+                        packetId = msgId,
+                        targetDeviceId = peer.deviceId,
+                        wireJson = "",
+                        createdAt = startedAt,
+                        nextRetryAt = startedAt + 5 * 60_000L
+                    )
+                )
+                updateConvPreview(conversationId, peer.displayName, false, safeName, startedAt, MessageDeliveryStatus.QUEUED)
+            }
             payloadId = transport.sendFile(endpointId, tempEnc)
-            pendingOutgoingFiles[payloadId] = tempEnc
-            val msgId = UUID.randomUUID().toString()
+            pendingOutgoingFiles[payloadId] = OutgoingFile(msgId, tempEnc)
             _activeTransfers.value = _activeTransfers.value + ActiveTransfer(payloadId, endpointId, conversationId, safeName, 0f)
 
             val encryptedMetaJson = buildEncryptedFileMetaJson(
@@ -869,31 +918,19 @@ class ChatRepository @Inject constructor(
                 timestampMs = System.currentTimeMillis(),
                 payloadJson = encryptedMetaJson
             )
-            transport.sendBytes(endpointId, wire.toJsonBytes())
-
-            dao.insertMessage(
-                MessageEntity(
-                    id = msgId,
-                    conversationId = conversationId,
-                    senderId = prof.deviceId,
-                    senderName = effectiveName(prof),
-                    recipientId = peer.deviceId,
-                    kind = kind,
-                    text = safeName,
-                    attachmentPath = file.absolutePath,
-                    attachmentName = safeName,
-                    replyToId = null,
-                    replyToSnippet = null,
-                    forwardedFrom = null,
-                    timestamp = System.currentTimeMillis(),
-                    status = MessageDeliveryStatus.SENT,
-                    isRelayed = false,
-                    hopCount = 0,
-                    encrypted = true,
-                    seqNumber = System.currentTimeMillis(),
-                    expiresAt = null
+            database.withTransaction {
+                dao.enqueuePendingPacket(
+                    PendingPacketEntity(
+                        packetId = msgId,
+                        targetDeviceId = peer.deviceId,
+                        wireJson = wire.toJsonString(),
+                        createdAt = wire.timestampMs,
+                        nextRetryAt = wire.timestampMs + 5 * 60_000L
+                    )
                 )
-            )
+            }
+            transport.sendBytes(endpointId, wire.toJsonBytes())
+            advanceMessageStatus(msgId, MessageDeliveryStatus.SENT)
             Result.success(Unit)
         } catch (e: Exception) {
             if (payloadId != -1L) {
@@ -902,14 +939,36 @@ class ChatRepository @Inject constructor(
                 _activeTransfers.value = _activeTransfers.value.filterNot { it.payloadId == payloadId }
             }
             encTempFile?.delete()
+            val pending = dao.getPendingPacket(msgId)
+            if (pending != null) {
+                database.withTransaction {
+                    advanceMessageStatus(msgId, MessageDeliveryStatus.FAILED)
+                    dao.enqueuePendingPacket(pending.copy(nextRetryAt = Long.MAX_VALUE))
+                }
+            } else if (dao.getMessage(msgId) == null) {
+                storedFile.delete()
+            }
             Result.failure(e)
         }
     }
 
     suspend fun cancelFileTransfer(payloadId: Long) {
         transport.cancelPayload(payloadId)
-        pendingOutgoingFiles.remove(payloadId)?.delete()
+        finishOutgoingFile(payloadId, succeeded = false)
+    }
+
+    private suspend fun finishOutgoingFile(payloadId: Long, succeeded: Boolean) = deliveryMutex.withLock {
+        val outgoing = pendingOutgoingFiles.remove(payloadId) ?: return@withLock
+        outgoing.tempFile.delete()
         _activeTransfers.value = _activeTransfers.value.filterNot { it.payloadId == payloadId }
+        if (!succeeded) {
+            database.withTransaction {
+                val pending = dao.getPendingPacket(outgoing.messageId) ?: return@withTransaction
+                advanceMessageStatus(outgoing.messageId, MessageDeliveryStatus.FAILED)
+                dao.enqueuePendingPacket(pending.copy(nextRetryAt = Long.MAX_VALUE))
+            }
+            _errors.tryEmit("File transfer interrupted or canceled")
+        }
     }
 
     suspend fun sendTyping(peerDeviceId: String, typing: Boolean) {
@@ -943,33 +1002,39 @@ class ChatRepository @Inject constructor(
         val pubB64 = peer.publicKeyB64 ?: return
         val aesKey = deriveAesKeyForPeer(prof.deviceId, peer.deviceId, pubB64) ?: return
 
-        val ackPacketId = UUID.randomUUID().toString()
-        val ackSeq = nextOutgoingAckSeq(peer.deviceId)
-        val canonicalConvId = canonicalConversationId(prof.deviceId, peer.deviceId)
-        val authPayload = buildAuthenticatedAckPayload(
-            crypto = crypto,
-            aesKey = aesKey,
-            ackType = AckType.READ,
-            senderId = prof.deviceId,
-            recipientId = peer.deviceId,
-            conversationId = canonicalConvId,
-            packetId = ackPacketId,
-            ackSeq = ackSeq,
-            messageIds = unread.map { it.id }
-        )
-        val wire = WirePacket(
-            type = PacketType.ACK_READ,
-            packetId = ackPacketId,
-            originId = prof.deviceId,
-            originName = effectiveName(prof),
-            targetId = convId,
-            ttl = MeshRouter.MAX_TTL,
-            hopCount = 0,
-            trail = listOf(prof.deviceId),
-            timestampMs = System.currentTimeMillis(),
-            payloadJson = authPayload
-        )
-        runCatching { transport.sendBytes(ep, wire.toJsonBytes()) }
+        for (batch in unread.chunked(100)) {
+            val ackPacketId = UUID.randomUUID().toString()
+            val ackSeq = nextOutgoingAckSeq(prof.deviceId, peer.deviceId)
+            val canonicalConvId = canonicalConversationId(prof.deviceId, peer.deviceId)
+            val authPayload = buildAuthenticatedAckPayload(
+                crypto = crypto,
+                aesKey = aesKey,
+                ackType = AckType.READ,
+                senderId = prof.deviceId,
+                recipientId = peer.deviceId,
+                conversationId = canonicalConvId,
+                packetId = ackPacketId,
+                ackSeq = ackSeq,
+                messageIds = batch.map { it.id }
+            )
+            val wire = WirePacket(
+                type = PacketType.ACK_READ,
+                packetId = ackPacketId,
+                originId = prof.deviceId,
+                originName = effectiveName(prof),
+                targetId = convId,
+                ttl = MeshRouter.MAX_TTL,
+                hopCount = 0,
+                trail = listOf(prof.deviceId),
+                timestampMs = System.currentTimeMillis(),
+                payloadJson = authPayload
+            )
+            if (runCatching { transport.sendBytes(ep, wire.toJsonBytes()) }.isSuccess) {
+                database.withTransaction {
+                    for (message in batch) advanceMessageStatus(message.id, MessageDeliveryStatus.READ)
+                }
+            }
+        }
     }
 
     suspend fun createOrJoinRoom(name: String, password: String?): String {
@@ -1112,11 +1177,18 @@ class ChatRepository @Inject constructor(
 
     suspend fun sendCallSignal(targetDeviceId: String, signalJson: String): Boolean {
         val prof = profileFlow.first()
-        val ep = deviceToEndpointId[targetDeviceId] ?: dao.getPeer(targetDeviceId)?.endpointId ?: return false
+        val peer = dao.getPeer(targetDeviceId) ?: return false
+        val ep = peer.endpointId ?: return false
+        if (peer.blocked) return false
+        val publicKey = peer.publicKeyB64 ?: return false
+        val key = deriveAesKeyForPeer(prof.deviceId, targetDeviceId, publicKey) ?: return false
+        val packetId = UUID.randomUUID().toString()
+        val aad = "CALL_SIGNAL|${prof.deviceId}|$targetDeviceId|$packetId".toByteArray(Charsets.UTF_8)
+        val ciphertext = crypto.encryptBytes(key, signalJson.toByteArray(Charsets.UTF_8), aad)
         if (!connectedEndpoints.contains(ep)) return false
         val wire = WirePacket(
             type = PacketType.CALL_SIGNAL,
-            packetId = UUID.randomUUID().toString(),
+            packetId = packetId,
             originId = prof.deviceId,
             originName = effectiveName(prof),
             targetId = targetDeviceId,
@@ -1124,7 +1196,7 @@ class ChatRepository @Inject constructor(
             hopCount = 0,
             trail = listOf(prof.deviceId),
             timestampMs = System.currentTimeMillis(),
-            payloadJson = signalJson
+            payloadJson = JSONObject().put("ciphertextB64", Base64.getEncoder().encodeToString(ciphertext)).toString()
         )
         return runCatching {
             transport.sendBytes(ep, wire.toJsonBytes())
@@ -1158,20 +1230,19 @@ class ChatRepository @Inject constructor(
         dao.clearConversations()
         dao.clearPeers()
         dao.clearPendingPackets()
+        dao.clearAckStates()
         dao.clearCalls()
         dao.clearMeshLogs()
         roomReplayWindows.clear()
         roomShareReplayWindows.clear()
-        ackReplayWindows.clear()
-        ackOutgoingSeq.clear()
         roomOutgoingSeq.clear()
-        ackedDeliveryIds.clear()
         pendingIncomingMeta.clear()
         pendingUnmatchedFiles.values.forEach { it.second.delete() }
         pendingUnmatchedFiles.clear()
-        pendingOutgoingFiles.values.forEach { it.delete() }
+        pendingOutgoingFiles.values.forEach { it.tempFile.delete() }
         pendingOutgoingFiles.clear()
         runCatching { File(context.filesDir, "received").deleteRecursively() }
+        runCatching { File(context.filesDir, "outgoing").deleteRecursively() }
         cleanupOrphanedTempFiles()
         dataStore.edit { it.clear() }
         ensureEveryoneRoom()
@@ -1191,11 +1262,8 @@ class ChatRepository @Inject constructor(
                         _activeTransfers.value = _activeTransfers.value.map {
                             if (it.payloadId == ev.payloadId) it.copy(progress = ev.progress) else it
                         }
-                        if (ev.progress >= 1f) {
-                            _activeTransfers.value = _activeTransfers.value.filterNot { it.payloadId == ev.payloadId }
-                            pendingOutgoingFiles.remove(ev.payloadId)?.delete()
-                        }
                     }
+                    is TransportEvent.FileFinished -> finishOutgoingFile(ev.payloadId, ev.succeeded)
                     is TransportEvent.FileReceived -> handleFileReceived(ev.endpointId, ev.payloadId, ev.file)
                     is TransportEvent.Error -> _errors.tryEmit(ev.message)
                     is TransportEvent.StreamReceived -> Unit
@@ -1354,12 +1422,12 @@ class ChatRepository @Inject constructor(
         if (packet.originId == prof.deviceId) return
 
         if (packet.type != PacketType.TYPING && packet.type != PacketType.HELLO_KEY_EXCHANGE &&
+            packet.type != PacketType.FILE_META &&
             meshRouter.markAndCheckDuplicate(packet.packetId)
         ) {
             if (packet.targetId == prof.deviceId) {
                 when (packet.type) {
                     PacketType.CHAT_MESSAGE -> handleDuplicateDirectChatPacket(endpointId, packet, prof)
-                    PacketType.FILE_META -> handleDuplicateFileMetaPacket(endpointId, packet, prof)
                 }
             }
             return
@@ -1385,7 +1453,7 @@ class ChatRepository @Inject constructor(
                         isDirect = true,
                         hopCount = 0
                     )
-                    flushPendingPacketsFor(packet.originId, endpointId)
+                    flushPendingPacketsFor(packet.originId)
                 }
             }
 
@@ -1457,16 +1525,18 @@ class ChatRepository @Inject constructor(
                     return
                 }
                 val (pid, meta) = parsed
+                if (peer.endpointId != endpointId || meta.conversationId != prof.deviceId) return
+                val payloadKey = endpointId to pid
                 val existingMsg = dao.getMessage(packet.packetId)
                 if (existingMsg != null && existingMsg.senderId == peer.deviceId && existingMsg.recipientId == prof.deviceId) {
                     sendDeliveredAck(endpointId, prof, packet.originId, packet.packetId)
                     return
                 }
-                val alreadyReceived = pendingUnmatchedFiles.remove(pid)?.second
+                val alreadyReceived = pendingUnmatchedFiles.remove(payloadKey)?.second
                 if (alreadyReceived != null) {
                     finalizeReceivedFile(endpointId, packet.packetId, meta, alreadyReceived, prof)
                 } else {
-                    pendingIncomingMeta[pid] = meta
+                    pendingIncomingMeta[payloadKey] = meta
                 }
             }
 
@@ -1528,11 +1598,17 @@ class ChatRepository @Inject constructor(
             }
 
             PacketType.CALL_SIGNAL -> {
-                if (packet.targetId == prof.deviceId) {
-                    _callSignals.tryEmit(
-                        IncomingCallSignal(packet.originId, packet.originName, endpointId, packet.payloadJson)
-                    )
-                }
+                if (packet.targetId != prof.deviceId) return
+                val peer = dao.getPeer(packet.originId) ?: return
+                if (peer.blocked || peer.endpointId != endpointId || endpointId !in connectedEndpoints) return
+                val publicKey = peer.publicKeyB64 ?: return
+                val key = deriveAesKeyForPeer(prof.deviceId, peer.deviceId, publicKey) ?: return
+                val aad = "CALL_SIGNAL|${peer.deviceId}|${prof.deviceId}|${packet.packetId}".toByteArray(Charsets.UTF_8)
+                val signal = runCatching {
+                    val ciphertext = JSONObject(packet.payloadJson).getString("ciphertextB64")
+                    crypto.decryptBytes(key, Base64.getDecoder().decode(ciphertext), aad).toString(Charsets.UTF_8)
+                }.getOrNull() ?: return
+                _callSignals.tryEmit(IncomingCallSignal(peer.deviceId, peer.displayName, endpointId, signal))
             }
         }
     }
@@ -1559,8 +1635,6 @@ class ChatRepository @Inject constructor(
 
         val keyChanged = prev?.publicKeyB64 != null && prev.publicKeyB64 != pubB64
         if (keyChanged) {
-            ackReplayWindows.remove(deviceId)
-            ackOutgoingSeq.remove(deviceId)
             _errors.tryEmit("SECURITY WARNING: $displayName's identity key changed! Re-verify Safety Fingerprint before trusting.")
         }
 
@@ -1840,11 +1914,15 @@ class ChatRepository @Inject constructor(
         )
     }.getOrNull()
 
-    private fun nextOutgoingAckSeq(peerDeviceId: String): Long =
-        ackOutgoingSeq.compute(peerDeviceId) { _, cur ->
-            val now = System.currentTimeMillis().coerceAtLeast(1L)
-            maxOf(now, (cur ?: 0L) + 1L)
-        } ?: 1L
+    private suspend fun nextOutgoingAckSeq(myId: String, peerId: String): Long =
+        database.withTransaction {
+            val conversationId = canonicalConversationId(myId, peerId)
+            val state = dao.getAckState(conversationId) ?: AckStateEntity(conversationId)
+            // Keep compatibility with peers that previously received timestamp-based ACK sequences.
+            val next = maxOf(System.currentTimeMillis().coerceAtLeast(1L), Math.addExact(state.lastOutgoing, 1L))
+            dao.saveAckState(state.copy(lastOutgoing = next))
+            next
+        }
 
     private suspend fun handleDuplicateDirectChatPacket(
         endpointId: String,
@@ -1872,33 +1950,6 @@ class ChatRepository @Inject constructor(
         }
     }
 
-    private suspend fun handleDuplicateFileMetaPacket(
-        endpointId: String,
-        packet: WirePacket,
-        prof: UserProfilePrefs
-    ) {
-        val peer = dao.getPeer(packet.originId) ?: return
-        if (peer.blocked) return
-        val pubB64 = peer.publicKeyB64 ?: return
-        val existing = dao.getMessage(packet.packetId) ?: return
-        if (existing.senderId != peer.deviceId || existing.recipientId != prof.deviceId) return
-
-        val aesKey = deriveAesKeyForPeer(prof.deviceId, peer.deviceId, pubB64) ?: return
-        val parsed = parseEncryptedFileMetaJson(
-            crypto = crypto,
-            aesKey = aesKey,
-            senderId = packet.originId,
-            senderName = packet.originName,
-            recipientId = prof.deviceId,
-            payloadJson = packet.payloadJson,
-            timestampMs = packet.timestampMs,
-            metaMessageId = packet.packetId
-        ) ?: return
-        if (parsed.second.fileName.isNotBlank()) {
-            sendDeliveredAck(endpointId, prof, packet.originId, packet.packetId)
-        }
-    }
-
     private suspend fun handleAuthenticatedAckPacket(
         packet: WirePacket,
         prof: UserProfilePrefs,
@@ -1909,43 +1960,49 @@ class ChatRepository @Inject constructor(
         val pubB64 = peer.publicKeyB64 ?: return
         val aesKey = deriveAesKeyForPeer(prof.deviceId, peer.deviceId, pubB64) ?: return
         val expectedConvId = canonicalConversationId(prof.deviceId, peer.deviceId)
-        val curReplay = ackReplayWindows[peer.deviceId] ?: (0L to 0L)
+        deliveryMutex.withLock {
+            database.withTransaction {
+                val state = dao.getAckState(expectedConvId) ?: AckStateEntity(expectedConvId)
 
-        val verified = verifyAndParseAuthenticatedAck(
-            crypto = crypto,
-            aesKey = aesKey,
-            expectedAckType = expectedAckType,
-            expectedSenderId = peer.deviceId,
-            expectedRecipientId = prof.deviceId,
-            expectedConversationId = expectedConvId,
-            packetId = packet.packetId,
-            payloadJson = packet.payloadJson,
-            currentHighestSeq = curReplay.first,
-            currentWindowMask = curReplay.second
-        )
-        if (verified == null) {
-            _errors.tryEmit("Rejected forged or replayed ACK from ${packet.originName}")
-            return
-        }
-
-        ackReplayWindows[peer.deviceId] = verified.replayUpdate.newHighestSeq to verified.replayUpdate.newWindowMask
-        val targetStatus = if (expectedAckType == AckType.READ) {
-            MessageDeliveryStatus.READ
-        } else {
-            MessageDeliveryStatus.DELIVERED
-        }
-
-        for (msgId in verified.ack.messageIds) {
-            val existing = dao.getMessage(msgId) ?: continue
-            if (existing.senderId == prof.deviceId &&
-                existing.recipientId == peer.deviceId &&
-                existing.conversationId == peer.deviceId
-            ) {
-                if (expectedAckType == AckType.DELIVERED) {
-                    ackedDeliveryIds.add(msgId)
+                val verified = verifyAndParseAuthenticatedAck(
+                    crypto = crypto,
+                    aesKey = aesKey,
+                    expectedAckType = expectedAckType,
+                    expectedSenderId = peer.deviceId,
+                    expectedRecipientId = prof.deviceId,
+                    expectedConversationId = expectedConvId,
+                    packetId = packet.packetId,
+                    payloadJson = packet.payloadJson,
+                    currentHighestSeq = state.highestIncoming,
+                    currentWindowMask = state.incomingMask
+                )
+                if (verified == null) {
+                    _errors.tryEmit("Rejected forged or replayed ACK from ${packet.originName}")
+                    return@withTransaction
                 }
-                advanceMessageStatus(msgId, targetStatus)
-                dao.removePendingPacket(msgId)
+
+                dao.saveAckState(
+                    state.copy(
+                        highestIncoming = verified.replayUpdate.newHighestSeq,
+                        incomingMask = verified.replayUpdate.newWindowMask
+                    )
+                )
+                val targetStatus = if (expectedAckType == AckType.READ) {
+                    MessageDeliveryStatus.READ
+                } else {
+                    MessageDeliveryStatus.DELIVERED
+                }
+
+                for (msgId in verified.ack.messageIds) {
+                    val existing = dao.getMessage(msgId) ?: continue
+                    if (existing.senderId == prof.deviceId &&
+                        existing.recipientId == peer.deviceId &&
+                        existing.conversationId == peer.deviceId
+                    ) {
+                        advanceMessageStatus(msgId, targetStatus)
+                        dao.removePendingPacket(msgId)
+                    }
+                }
             }
         }
     }
@@ -1962,7 +2019,7 @@ class ChatRepository @Inject constructor(
         val aesKey = deriveAesKeyForPeer(prof.deviceId, targetDeviceId, pubB64) ?: return
 
         val ackPacketId = UUID.randomUUID().toString()
-        val ackSeq = nextOutgoingAckSeq(targetDeviceId)
+        val ackSeq = nextOutgoingAckSeq(prof.deviceId, targetDeviceId)
         val canonicalConvId = canonicalConversationId(prof.deviceId, targetDeviceId)
         val authPayload = buildAuthenticatedAckPayload(
             crypto = crypto,
@@ -2029,36 +2086,82 @@ class ChatRepository @Inject constructor(
      * Immediately attempts queued/unacked packets when a peer reconnects.
      * Packets stay in `pending_packets` until authenticated `ACK_DELIVERED` or `ACK_READ` confirms arrival.
      */
-    private suspend fun flushPendingPacketsFor(peerDeviceId: String, endpointId: String) {
+    private suspend fun flushPendingPacketsFor(peerDeviceId: String) {
         val now = System.currentTimeMillis()
-        val pending = dao.getPendingPacketsForTarget(peerDeviceId)
-        for (pkt in pending) {
-            val sentOk = runCatching {
-                transport.sendBytes(endpointId, pkt.wireJson.toByteArray(Charsets.UTF_8))
-                true
-            }.getOrDefault(false)
-            if (sentOk) {
-                advanceMessageStatus(pkt.packetId, MessageDeliveryStatus.SENT)
-                dao.enqueuePendingPacket(
-                    pkt.copy(
-                        sentOverWire = true,
-                        lastAttemptAt = now,
-                        nextRetryAt = now + computeRetryBackoffMs(pkt.retryCount)
-                    )
-                )
+        deliveryMutex.withLock {
+            for (packet in dao.getPendingPacketsForTarget(peerDeviceId)) {
+                if (dao.getMessage(packet.packetId)?.kind == "text") {
+                    dao.enqueuePendingPacket(packet.copy(nextRetryAt = now))
+                }
             }
         }
+        processDuePendingRetries(now)
+    }
+
+    suspend fun retryMessage(messageId: String): Result<Unit> {
+        val profile = profileFlow.first()
+        val message = dao.getMessage(messageId)
+        if (message == null || message.senderId != profile.deviceId ||
+            message.status != MessageDeliveryStatus.FAILED
+        ) return Result.failure(IllegalStateException("Message is no longer available to retry"))
+
+        if (message.kind != "text") {
+            return deliveryMutex.withLock {
+                val current = dao.getMessage(messageId)
+                val file = current?.attachmentPath?.let(::File)
+                if (current?.status != MessageDeliveryStatus.FAILED || file == null || !file.isFile) {
+                    return@withLock Result.failure(IllegalStateException("Attachment is no longer available"))
+                }
+                val mimeType = java.net.URLConnection.guessContentTypeFromName(file.name) ?: "application/octet-stream"
+                sendAttachment(current.conversationId, file, current.kind, mimeType, messageId)
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        val requeued = deliveryMutex.withLock {
+            database.withTransaction {
+                if (dao.getMessage(messageId)?.status != MessageDeliveryStatus.FAILED) return@withTransaction false
+                val packet = dao.getPendingPacket(messageId) ?: return@withTransaction false
+                dao.enqueuePendingPacket(packet.copy(retryCount = 0, nextRetryAt = now))
+                dao.updateMessageStatus(messageId, MessageDeliveryStatus.QUEUED)
+                dao.updatePreviewStatus(message.conversationId, message.timestamp, MessageDeliveryStatus.QUEUED)
+                true
+            }
+        }
+        if (requeued) {
+            processDuePendingRetries(now)
+            return Result.success(Unit)
+        }
+        // Older releases discarded exhausted packets. Recover the saved text with a new packet ID.
+        if (dao.getMessage(messageId)?.status == MessageDeliveryStatus.FAILED) {
+            return sendTextMessage(
+                message.conversationId, message.text, message.replyToId, message.replyToSnippet, message.forwardedFrom,
+                existingRoomMessageId = message.id.takeIf { message.conversationId.startsWith("room:") }
+            ).onSuccess {
+                if (!message.conversationId.startsWith("room:")) dao.deleteMessage(messageId)
+            }
+        }
+        return Result.failure(IllegalStateException("Message is no longer available to retry"))
     }
 
     /**
      * Periodic ACK timeout & exponential-backoff retry worker.
      * Never discards offline queued packets while zero peers are connected.
      */
-    private suspend fun processDuePendingRetries(nowMs: Long) {
+    private suspend fun processDuePendingRetries(nowMs: Long) = deliveryMutex.withLock {
         val due = dao.getDuePendingPackets(nowMs)
         val hasConnections = connectedEndpoints.isNotEmpty()
         for (pkt in due) {
             val msg = dao.getMessage(pkt.packetId)
+            if (msg != null && msg.kind != "text" &&
+                msg.status != MessageDeliveryStatus.DELIVERED && msg.status != MessageDeliveryStatus.READ
+            ) {
+                database.withTransaction {
+                    advanceMessageStatus(pkt.packetId, MessageDeliveryStatus.FAILED)
+                    dao.enqueuePendingPacket(pkt.copy(nextRetryAt = Long.MAX_VALUE))
+                }
+                continue
+            }
             when (evaluateRetryQueueEntry(msg?.status, pkt.retryCount, pkt.maxRetries, hasConnections)) {
                 RetryDecision.DELIVERED_OR_GONE_REMOVE -> {
                     dao.removePendingPacket(pkt.packetId)
@@ -2071,8 +2174,10 @@ class ChatRepository @Inject constructor(
                     continue
                 }
                 RetryDecision.EXHAUSTED_FAIL_REMOVE -> {
-                    dao.removePendingPacket(pkt.packetId)
-                    advanceMessageStatus(pkt.packetId, MessageDeliveryStatus.FAILED)
+                    database.withTransaction {
+                        advanceMessageStatus(pkt.packetId, MessageDeliveryStatus.FAILED)
+                        dao.enqueuePendingPacket(pkt.copy(nextRetryAt = Long.MAX_VALUE))
+                    }
                     continue
                 }
                 RetryDecision.RETRY_NOW -> Unit
@@ -2111,15 +2216,16 @@ class ChatRepository @Inject constructor(
 
     private suspend fun handleFileReceived(endpointId: String, payloadId: Long, file: File) {
         _activeTransfers.value = _activeTransfers.value.filterNot { it.payloadId == payloadId }
+        val payloadKey = endpointId to payloadId
         if (file.length() > MAX_FILE_BYTES + MAX_ENCRYPTED_FILE_OVERHEAD) {
             file.delete()
-            pendingIncomingMeta.remove(payloadId)
+            pendingIncomingMeta.remove(payloadKey)
             _errors.tryEmit("Rejected incoming file: exceeds 25 MB limit")
             return
         }
-        val meta = pendingIncomingMeta.remove(payloadId)
+        val meta = pendingIncomingMeta.remove(payloadKey)
         if (meta == null) {
-            pendingUnmatchedFiles[payloadId] = System.currentTimeMillis() to file
+            pendingUnmatchedFiles[payloadKey] = System.currentTimeMillis() to file
             return
         }
         val prof = profileFlow.first()
@@ -2163,7 +2269,7 @@ class ChatRepository @Inject constructor(
             }
 
             val actualHash = crypto.sha256HexBytes(decrypted)
-            if (meta.sha256.isNotBlank() && actualHash != meta.sha256) {
+            if (actualHash != meta.sha256) {
                 _errors.tryEmit("Rejected file $safeName: SHA-256 integrity mismatch")
                 return
             }
@@ -2179,7 +2285,7 @@ class ChatRepository @Inject constructor(
                     conversationId = convId,
                     senderId = meta.senderId,
                     senderName = meta.senderName,
-                    recipientId = meta.conversationId,
+                    recipientId = prof.deviceId,
                     kind = meta.kind,
                     text = safeName,
                     attachmentPath = destFile.absolutePath,
@@ -2235,10 +2341,12 @@ class ChatRepository @Inject constructor(
         )
     }
 
-    private suspend fun broadcastToConnectedEndpoints(bytes: ByteArray) {
+    private suspend fun broadcastToConnectedEndpoints(bytes: ByteArray): Boolean {
+        var sent = false
         for (ep in connectedEndpoints) {
-            runCatching { transport.sendBytes(ep, bytes) }
+            if (runCatching { transport.sendBytes(ep, bytes) }.isSuccess) sent = true
         }
+        return sent
     }
 
     private fun effectiveName(prof: UserProfilePrefs): String =

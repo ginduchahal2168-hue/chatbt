@@ -211,6 +211,7 @@ fun ChatScreen(
                         onReply = { replyTarget = msg },
                         onForward = { forwardTarget = msg },
                         onCopy = { clipboard.setText(AnnotatedString(msg.text)) },
+                        onRetry = { vm.retryMessage(msg.id) },
                         onDelete = { vm.deleteMessage(msg.id) }
                     )
                 }
@@ -367,6 +368,7 @@ private fun MessageBubble(
     onReply: () -> Unit,
     onForward: () -> Unit,
     onCopy: () -> Unit,
+    onRetry: () -> Unit,
     onDelete: () -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -425,6 +427,9 @@ private fun MessageBubble(
                 DropdownMenuItem(text = { Text("Reply") }, onClick = { expanded = false; onReply() })
                 DropdownMenuItem(text = { Text("Forward") }, onClick = { expanded = false; onForward() })
                 DropdownMenuItem(text = { Text("Copy") }, onClick = { expanded = false; onCopy() })
+                if (isMine && msg.status == MessageDeliveryStatus.FAILED) {
+                    DropdownMenuItem(text = { Text("Retry") }, onClick = { expanded = false; onRetry() })
+                }
                 DropdownMenuItem(text = { Text("Delete") }, onClick = { expanded = false; onDelete() })
             }
         }

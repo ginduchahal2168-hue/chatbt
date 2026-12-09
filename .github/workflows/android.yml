@@ -10,11 +10,16 @@ on:
     branches: [ main, master ]
     paths:
       - 'android-app/**'
+      - '.github/workflows/android.yml'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     env:
       HAS_SIGNING_B64: ${{ secrets.NEARCHAT_KEYSTORE_B64 != '' }}
       HAS_SIGNING_STORE_PW: ${{ secrets.NEARCHAT_KEYSTORE_PASSWORD != '' }}
@@ -23,11 +28,14 @@ jobs:
       HAS_ALL_SIGNING_SECRETS: ${{ secrets.NEARCHAT_KEYSTORE_B64 != '' && secrets.NEARCHAT_KEYSTORE_PASSWORD != '' && secrets.NEARCHAT_KEY_ALIAS != '' && secrets.NEARCHAT_KEY_PASSWORD != '' }}
     defaults:
       run:
+        shell: bash
         working-directory: android-app
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Validate Signing Secrets Configuration
         run: |
@@ -57,6 +65,8 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - uses: gradle/actions/wrapper-validation@v4
+
       - name: Validate Gradle Wrapper Integrity
         run: |
           test -f gradlew
@@ -67,9 +77,14 @@ jobs:
           chmod +x gradlew
           bash ./gradlew --version
 
+      - name: Clean
+        run: |
+          mkdir -p build-logs
+          bash ./gradlew clean --console=plain 2>&1 | tee build-logs/clean.log
+
       - name: Run Android Lint
         run: |
-          bash ./gradlew lintDebug --stacktrace
+          bash ./gradlew lintDebug --console=plain --stacktrace 2>&1 | tee build-logs/lintDebug.log
           test -f app/build/reports/lint-results-debug.xml
 
       - name: Upload Android Lint Report
@@ -81,8 +96,8 @@ jobs:
 
       - name: Run Kotlin Unit Tests
         run: |
-          bash ./gradlew testDebugUnitTest --stacktrace
-          test -d app/build/test-results/testDebugUnitTest
+          bash ./gradlew testDebugUnitTest --console=plain --stacktrace 2>&1 | tee build-logs/testDebugUnitTest.log
+          compgen -G "app/build/test-results/testDebugUnitTest/TEST-*.xml" > /dev/null
 
       - name: Upload Unit Test Reports
         if: always()
@@ -95,60 +110,92 @@ jobs:
 
       - name: Build Debug APK
         run: |
-          bash ./gradlew assembleDebug --stacktrace
-          test -f app/build/outputs/apk/debug/app-debug.apk
+          bash ./gradlew assembleDebug --console=plain --stacktrace 2>&1 | tee build-logs/assembleDebug.log
+          cd app/build/outputs/apk/debug
+          unzip -tq app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify app-debug.apk
+          sha256sum app-debug.apk > SHA256SUMS
+          sha256sum -c SHA256SUMS
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: nearchat-debug-apk
-          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          path: |
+            android-app/app/build/outputs/apk/debug/app-debug.apk
+            android-app/app/build/outputs/apk/debug/SHA256SUMS
 
       - name: Decode Release Keystore
         if: ${{ env.HAS_ALL_SIGNING_SECRETS == 'true' }}
         env:
           NEARCHAT_KEYSTORE_B64: ${{ secrets.NEARCHAT_KEYSTORE_B64 }}
         run: |
-          echo "$NEARCHAT_KEYSTORE_B64" | base64 --decode > app/release-keystore.jks
-          test -s app/release-keystore.jks
+          umask 077
+          printf '%s' "$NEARCHAT_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/nearchat-release.jks"
+          test -s "$RUNNER_TEMP/nearchat-release.jks"
 
       - name: Build Signed Release APK & AAB
         if: ${{ env.HAS_ALL_SIGNING_SECRETS == 'true' }}
         env:
-          NEARCHAT_KEYSTORE_PATH: release-keystore.jks
+          NEARCHAT_KEYSTORE_PATH: ${{ runner.temp }}/nearchat-release.jks
           NEARCHAT_KEYSTORE_PASSWORD: ${{ secrets.NEARCHAT_KEYSTORE_PASSWORD }}
           NEARCHAT_KEY_ALIAS: ${{ secrets.NEARCHAT_KEY_ALIAS }}
           NEARCHAT_KEY_PASSWORD: ${{ secrets.NEARCHAT_KEY_PASSWORD }}
         run: |
-          bash ./gradlew assembleRelease bundleRelease --stacktrace
-          test -f app/build/outputs/apk/release/app-release.apk
-          test -f app/build/outputs/bundle/release/app-release.aab
+          bash ./gradlew assembleRelease --console=plain --stacktrace 2>&1 | tee build-logs/assembleRelease.log
+          bash ./gradlew bundleRelease --console=plain --stacktrace 2>&1 | tee build-logs/bundleRelease.log
+          mkdir -p release-artifacts
+          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/bundle/release/app-release.aab release-artifacts/
+          cd release-artifacts
+          unzip -tq app-release.apk
+          unzip -tq app-release.aab
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify app-release.apk
+          jarsigner -verify app-release.aab > bundle-verification.log
+          grep -q '^jar verified\.' bundle-verification.log
+          sha256sum app-release.apk app-release.aab > SHA256SUMS
+          sha256sum -c SHA256SUMS
 
       - name: Upload Signed Release Artifacts
         if: ${{ env.HAS_ALL_SIGNING_SECRETS == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: nearchat-signed-release
-          path: |
-            android-app/app/build/outputs/apk/release/app-release.apk
-            android-app/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          path: android-app/release-artifacts/
 
       - name: Cleanup Decoded Keystore
         if: ${{ always() && env.HAS_ALL_SIGNING_SECRETS == 'true' }}
-        run: rm -f app/release-keystore.jks
+        run: rm -f "$RUNNER_TEMP/nearchat-release.jks"
 
       - name: Build Unsigned Release APK & AAB (No Signing Secrets)
         if: ${{ env.HAS_ALL_SIGNING_SECRETS != 'true' }}
         run: |
-          bash ./gradlew assembleRelease bundleRelease --stacktrace
-          test -f app/build/outputs/apk/release/app-release-unsigned.apk
-          test -f app/build/outputs/bundle/release/app-release.aab
+          bash ./gradlew assembleRelease --console=plain --stacktrace 2>&1 | tee build-logs/assembleRelease.log
+          bash ./gradlew bundleRelease --console=plain --stacktrace 2>&1 | tee build-logs/bundleRelease.log
+          mkdir -p release-artifacts
+          cp app/build/outputs/apk/release/app-release-unsigned.apk release-artifacts/
+          cp app/build/outputs/bundle/release/app-release.aab release-artifacts/app-release-unsigned.aab
+          cd release-artifacts
+          unzip -tq app-release-unsigned.apk
+          unzip -tq app-release-unsigned.aab
+          jarsigner -verify app-release-unsigned.aab > bundle-verification.log
+          grep -q '^jar is unsigned\.' bundle-verification.log
+          sha256sum app-release-unsigned.apk app-release-unsigned.aab > SHA256SUMS
+          sha256sum -c SHA256SUMS
 
       - name: Upload Unsigned Release Artifacts
         if: ${{ env.HAS_ALL_SIGNING_SECRETS != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: nearchat-unsigned-release
-          path: |
-            android-app/app/build/outputs/apk/release/app-release-unsigned.apk
-            android-app/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          path: android-app/release-artifacts/
+
+
+      - name: Upload Gradle build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-logs
+          path: android-app/build-logs/

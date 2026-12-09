@@ -54,7 +54,11 @@ class NearbyTransportManager @Inject constructor(
             }
             when (update.status) {
                 PayloadTransferUpdate.Status.SUCCESS -> {
-                    val payload = incomingFilePayloads.remove(update.payloadId) ?: return
+                    val payload = incomingFilePayloads.remove(update.payloadId)
+                    if (payload == null) {
+                        _events.tryEmit(TransportEvent.FileFinished(update.payloadId, succeeded = true))
+                        return
+                    }
                     val uri = payload.asFile()?.asUri()
                     val destDir = File(context.filesDir, "received").apply { mkdirs() }
                     val destFile = File(destDir, "payload_${update.payloadId}_${System.currentTimeMillis()}")
@@ -76,8 +80,11 @@ class NearbyTransportManager @Inject constructor(
                 }
                 PayloadTransferUpdate.Status.FAILURE,
                 PayloadTransferUpdate.Status.CANCELED -> {
-                    incomingFilePayloads.remove(update.payloadId)
-                    _events.tryEmit(TransportEvent.Error("File transfer interrupted or canceled"))
+                    if (incomingFilePayloads.remove(update.payloadId) != null) {
+                        _events.tryEmit(TransportEvent.Error("Incoming file transfer interrupted or canceled"))
+                    } else {
+                        _events.tryEmit(TransportEvent.FileFinished(update.payloadId, succeeded = false))
+                    }
                 }
                 else -> Unit
             }

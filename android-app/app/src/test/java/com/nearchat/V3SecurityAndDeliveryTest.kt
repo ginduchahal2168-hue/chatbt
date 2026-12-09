@@ -292,14 +292,14 @@ class V3SecurityAndDeliveryTest {
             fileName = "../../secret_tax_return.pdf",
             fileSize = 1024L,
             mimeType = "application/pdf",
-            sha256 = "abcd1234",
+            sha256 = "abcd1234".repeat(8),
             kind = "document",
             conversationId = "dev-B"
         )
 
         assertFalse(jsonStr.contains("secret_tax_return"))
         assertFalse(jsonStr.contains("application/pdf"))
-        assertFalse(jsonStr.contains("abcd1234"))
+        assertFalse(jsonStr.contains("abcd1234".repeat(8)))
         val outer = JSONObject(jsonStr)
         assertEquals(42L, outer.getLong("payloadId"))
         assertEquals("tr-101", outer.getString("transferId"))
@@ -320,7 +320,7 @@ class V3SecurityAndDeliveryTest {
         assertEquals("secret_tax_return.pdf", parsed.second.fileName)
         assertEquals(1024L, parsed.second.fileSize)
         assertEquals("application/pdf", parsed.second.mimeType)
-        assertEquals("abcd1234", parsed.second.sha256)
+        assertEquals("abcd1234".repeat(8), parsed.second.sha256)
         assertEquals("file-msg-42", parsed.second.metaMessageId)
 
         val wrongRecipient = ChatRepository.parseEncryptedFileMetaJson(
