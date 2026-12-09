@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.StatFs
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -91,7 +92,7 @@ class NearChatViewModel @Inject constructor(
         val btOn = btMgr?.adapter?.isEnabled ?: false
         val locMgr = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         val locOn = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
-            locMgr?.isLocationEnabled ?: false
+            locMgr?.let(LocationManagerCompat::isLocationEnabled) ?: false
         } else true
         val stat = StatFs(context.filesDir.absolutePath)
         val availMb = (stat.availableBlocksLong * stat.blockSizeLong) / (1024L * 1024L)
