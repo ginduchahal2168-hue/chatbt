@@ -198,8 +198,9 @@ class WifiDirectFallbackTransport @Inject constructor(
 
     @SuppressLint("MissingPermission")
     fun register() {
-        if (registered || manager == null) return
-        channel = manager.initialize(context, context.mainLooper, null)
+        if (registered) return
+        val wifiManager = manager ?: return
+        channel = wifiManager.initialize(context, context.mainLooper, null)
         val filter = IntentFilter().apply {
             addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
@@ -218,7 +219,7 @@ class WifiDirectFallbackTransport @Inject constructor(
             setupDnsSdListeners(ch)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 runCatching {
-                    manager.requestDeviceInfo(ch) { dev ->
+                    wifiManager.requestDeviceInfo(ch) { dev ->
                         if (dev != null) {
                             _state.value = _state.value.copy(
                                 thisDeviceAddress = normalizeValidMac(dev.deviceAddress),

@@ -5,6 +5,8 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Size
 import android.view.Surface
 import androidx.camera.core.CameraSelector
@@ -132,7 +134,7 @@ class VideoCallEngine @Inject constructor(
         encoder = enc
 
         networkJob = scope.launch(Dispatchers.IO) {
-            var firstFrameReported = false
+            var authenticatedVideoReceived = false
             try {
                 val sock = if (isHostServer) {
                     val ss = ServerSocket(VIDEO_TCP_PORT).also {
@@ -156,11 +158,9 @@ class VideoCallEngine @Inject constructor(
                 val dos = DataOutputStream(sock.getOutputStream()).also { sendOut = it }
                 val input = DataInputStream(sock.getInputStream())
 
-                onVideoConnected?.invoke()
                 launchEncoderDrainLoop(scope, enc, dos, callId, keyCopy, onFallbackAudioOnly)
 
                 val bufInfo = MediaCodec.BufferInfo()
-                var cachedCsd: ByteArray? = null
                 while (isActive && !stopped) {
                     val frameType = input.readByte()
                     val seq = input.readInt()
@@ -174,23 +174,27 @@ class VideoCallEngine @Inject constructor(
                     val nal = runCatching { crypto.decryptBytes(keyCopy, encrypted, aad) }.getOrNull()
                         ?: continue
 
+                    if (!authenticatedVideoReceived) {
+                        authenticatedVideoReceived = true
+                        onVideoConnected?.invoke()
+                    }
                     if (frameType == FRAME_CSD) {
-                        cachedCsd = nal
                         if (decoder == null) {
-                            decoder = configureAndStartDecoder(remoteSurface, nal)
+                            val codec = configureAndStartDecoder(remoteSurface, nal)
+                            decoder = codec
+                            var firstFrameReported = false
+                            codec.setOnFrameRenderedListener({ renderedCodec, _, _ ->
+                                if (!stopped && decoder === renderedCodec && !firstFrameReported) {
+                                    firstFrameReported = true
+                                    onFirstFrameRendered?.invoke()
+                                }
+                            }, Handler(Looper.getMainLooper()))
                             onDecoderInitialized?.invoke()
                         }
                         continue
                     }
 
-                    val dec = decoder ?: run {
-                        val csd = cachedCsd ?: continue
-                        configureAndStartDecoder(remoteSurface, csd).also {
-                            decoder = it
-                            onDecoderInitialized?.invoke()
-                        }
-                    }
-
+                    val dec = decoder ?: continue
                     val inIdx = dec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
                         val inBuf = dec.getInputBuffer(inIdx)
@@ -202,10 +206,6 @@ class VideoCallEngine @Inject constructor(
                     var outIdx = dec.dequeueOutputBuffer(bufInfo, 0)
                     while (outIdx >= 0) {
                         dec.releaseOutputBuffer(outIdx, true)
-                        if (!firstFrameReported) {
-                            firstFrameReported = true
-                            onFirstFrameRendered?.invoke()
-                        }
                         outIdx = dec.dequeueOutputBuffer(bufInfo, 0)
                     }
                 }
