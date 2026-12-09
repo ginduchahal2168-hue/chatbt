@@ -1131,10 +1131,13 @@ class ChatRepository @Inject constructor(
         }
     }
 
-    suspend fun sendSosBroadcast(note: String) {
+    suspend fun sendSosBroadcast(note: String): Boolean = sendSos(
+        text = "SOS EMERGENCY: ${note.ifBlank { "Immediate assistance needed nearby" }}",
+        msgId = UUID.randomUUID().toString()
+    )
+
+    private suspend fun sendSos(text: String, msgId: String): Boolean {
         val prof = profileFlow.first()
-        val text = "SOS EMERGENCY: ${note.ifBlank { "Immediate assistance needed nearby" }}"
-        val msgId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val wire = WirePacket(
             type = PacketType.SOS_BROADCAST,
@@ -1148,6 +1151,8 @@ class ChatRepository @Inject constructor(
             timestampMs = now,
             payloadJson = JSONObject().put("text", text).toString()
         )
+        meshRouter.markAndCheckDuplicate(msgId)
+        val sent = broadcastToConnectedEndpoints(wire.toJsonBytes())
         dao.insertMessage(
             MessageEntity(
                 id = msgId,
@@ -1163,7 +1168,7 @@ class ChatRepository @Inject constructor(
                 replyToSnippet = null,
                 forwardedFrom = null,
                 timestamp = now,
-                status = if (connectedEndpoints.isNotEmpty()) MessageDeliveryStatus.SENT else MessageDeliveryStatus.QUEUED,
+                status = if (sent) MessageDeliveryStatus.SENT else MessageDeliveryStatus.FAILED,
                 isRelayed = false,
                 hopCount = 0,
                 encrypted = false,
@@ -1171,8 +1176,7 @@ class ChatRepository @Inject constructor(
                 expiresAt = null
             )
         )
-        meshRouter.markAndCheckDuplicate(msgId)
-        broadcastToConnectedEndpoints(wire.toJsonBytes())
+        return sent
     }
 
     suspend fun sendCallSignal(targetDeviceId: String, signalJson: String): Boolean {
@@ -1304,7 +1308,13 @@ class ChatRepository @Inject constructor(
 
         val prof = profileFlow.first()
         if (updated.trusted && prof.autoConnectTrusted && !updated.connected) {
-            transport.requestConnection(ep.endpointId, "${prof.deviceId}|${effectiveName(prof)}")
+            try {
+                transport.requestConnection(ep.endpointId, "${prof.deviceId}|${effectiveName(prof)}")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _errors.tryEmit("Nearby reconnection failed: ${error.message}")
+            }
         }
     }
 
@@ -1438,8 +1448,9 @@ class ChatRepository @Inject constructor(
 
         when (packet.type) {
             PacketType.HELLO_KEY_EXCHANGE -> {
-                endpointToDeviceId[endpointId] = packet.originId
-                deviceToEndpointId[packet.originId] = endpointId
+                if (endpointId !in connectedEndpoints) return
+                val advertisedId = endpointToDeviceId[endpointId]
+                if (advertisedId != null && advertisedId != packet.originId) return
                 val obj = runCatching { JSONObject(packet.payloadJson) }.getOrNull() ?: return
                 val pubB64 = obj.optString("publicKeyB64")
                 val p2pMac = WifiDirectFallbackTransport.normalizeValidMac(obj.optString("wifiP2pMac"))
@@ -1453,7 +1464,12 @@ class ChatRepository @Inject constructor(
                         isDirect = true,
                         hopCount = 0
                     )
-                    flushPendingPacketsFor(packet.originId)
+                    val peer = dao.getPeer(packet.originId)
+                    if (peer?.publicKeyB64 == pubB64 && peer.endpointId == endpointId && !peer.blocked) {
+                        endpointToDeviceId[endpointId] = packet.originId
+                        deviceToEndpointId[packet.originId] = endpointId
+                        flushPendingPacketsFor(packet.originId)
+                    }
                 }
             }
 
@@ -1467,7 +1483,7 @@ class ChatRepository @Inject constructor(
                         endpointId = endpointId,
                         pubB64 = pubB64,
                         wifiP2pMac = null,
-                        isDirect = packet.hopCount == 0,
+                        isDirect = false,
                         hopCount = packet.hopCount
                     )
                 }
@@ -1627,13 +1643,14 @@ class ChatRepository @Inject constructor(
         if (decoded.size != 32) return
         val fp = crypto.computeSafetyFingerprint(myKeys.publicKey, decoded)
         val prev = dao.getPeer(deviceId)
-
-        // Do not allow an indirect multi-hop announce to overwrite a direct peer's established key
-        if (!isDirect && prev?.connected == true && prev.publicKeyB64 != null && prev.publicKeyB64 != pubB64) {
-            return
-        }
+        if (prev?.blocked == true) return
 
         val keyChanged = prev?.publicKeyB64 != null && prev.publicKeyB64 != pubB64
+        if (keyChanged && (!isDirect || prev?.trusted == true || prev?.identityVerified == true)) {
+            _errors.tryEmit("Rejected a different identity key for $displayName")
+            if (isDirect) runCatching { transport.disconnectFromEndpoint(endpointId) }
+            return
+        }
         if (keyChanged) {
             _errors.tryEmit("SECURITY WARNING: $displayName's identity key changed! Re-verify Safety Fingerprint before trusting.")
         }
@@ -1673,8 +1690,8 @@ class ChatRepository @Inject constructor(
             identityVerified = nextVerified,
             connected = if (isDirect) true else (prev?.connected ?: false),
             outOfRange = if (isDirect) false else (prev?.outOfRange ?: true),
-            isRelayed = !isDirect,
-            hopCount = if (isDirect) 0 else hopCount,
+            isRelayed = !isDirect && prev?.connected != true,
+            hopCount = if (isDirect || prev?.connected == true) 0 else hopCount,
             lastIncomingSeq = if (keyChanged) 0L else (prev?.lastIncomingSeq ?: 0L),
             replayWindowMask = if (keyChanged) 0L else (prev?.replayWindowMask ?: 0L),
             wifiP2pMac = cleanMac,
@@ -2105,6 +2122,10 @@ class ChatRepository @Inject constructor(
             message.status != MessageDeliveryStatus.FAILED
         ) return Result.failure(IllegalStateException("Message is no longer available to retry"))
 
+        if (message.kind == "sos") {
+            return if (sendSos(message.text.orEmpty(), messageId)) Result.success(Unit)
+            else Result.failure(IllegalStateException("No nearby peer accepted the SOS broadcast"))
+        }
         if (message.kind != "text") {
             return deliveryMutex.withLock {
                 val current = dao.getMessage(messageId)

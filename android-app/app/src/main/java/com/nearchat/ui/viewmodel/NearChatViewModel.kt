@@ -264,8 +264,11 @@ class NearChatViewModel @Inject constructor(
 
     fun sendSos(note: String) {
         viewModelScope.launch {
-            repository.sendSosBroadcast(note)
-            _toastMessage.tryEmit("SOS broadcast transmitted to nearby peers")
+            val sent = repository.sendSosBroadcast(note)
+            _toastMessage.tryEmit(
+                if (sent) "SOS broadcast transmitted to nearby peers"
+                else "SOS failed: no nearby peer accepted the broadcast"
+            )
         }
     }
 
