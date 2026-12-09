@@ -1,0 +1,6 @@
+{
+  "name": "NearChat – Offline P2P Messenger",
+  "description": "Local browser BroadcastChannel demonstration of NearChat P2P messaging UI alongside the native Kotlin Android Nearby Connections & Wi-Fi Direct project in /android-app.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

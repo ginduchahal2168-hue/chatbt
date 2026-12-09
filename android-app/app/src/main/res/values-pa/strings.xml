@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">ਨੀਅਰਚੈਟ</string>
+    <string name="tab_chats">ਚੈਟਾਂ</string>
+    <string name="tab_nearby">ਨੇੜਲੇ</string>
+    <string name="tab_calls">ਕਾਲਾਂ</string>
+    <string name="tab_contacts">ਸੰਪਰਕ</string>
+    <string name="tab_settings">ਸੈਟਿੰਗਾਂ</string>
+    <string name="onboarding_title">ਆਪਣੀ ਲੋਕਲ ਪਛਾਣ ਬਣਾਓ</string>
+    <string name="onboarding_subtitle">ਕੋਈ ਲੌਗਇਨ, ਫ਼ੋਨ ਨੰਬਰ ਜਾਂ ਸਰਵਰ ਨਹੀਂ। ਸਾਰਾ ਡੇਟਾ ਤੁਹਾਡੇ ਫ਼ੋਨ ਤੇ ਰਹਿੰਦਾ ਹੈ।</string>
+    <string name="display_name_hint">ਤੁਹਾਡਾ ਨਾਮ</string>
+    <string name="start_nearchat">NearChat ਸ਼ੁਰੂ ਕਰੋ</string>
+    <string name="connect">ਜੁੜੋ</string>
+    <string name="accept">ਮਨਜ਼ੂਰ</string>
+    <string name="decline">ਰੱਦ ਕਰੋ</string>
+    <string name="type_message">ਸੁਨੇਹਾ (E2EE)</string>
+    <string name="send">ਭੇਜੋ</string>
+    <string name="everyone_nearby">ਸਾਰੇ ਨੇੜਲੇ</string>
+    <string name="sos_broadcast">SOS ਐਮਰਜੈਂਸੀ</string>
+</resources>

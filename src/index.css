@@ -1,0 +1,48 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', 'Noto Sans Gurmukhi', 'Noto Sans Devanagari', 'Noto Sans Arabic', system-ui, sans-serif;
+    --font-sans: 'DM Sans', 'Noto Sans Gurmukhi', 'Noto Sans Devanagari', 'Noto Sans Arabic', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle chat wallpaper texture without external URLs */
+.chat-canvas-light {
+  background-color: #EFEAE2;
+  background-image: radial-gradient(rgba(15, 118, 110, 0.06) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.chat-canvas-dark {
+  background-color: #0B141A;
+  background-image: radial-gradient(rgba(20, 184, 166, 0.06) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,154 @@
+name: NearChat Android CI
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'android-app/**'
+      - '.github/workflows/android.yml'
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'android-app/**'
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    env:
+      HAS_SIGNING_B64: ${{ secrets.NEARCHAT_KEYSTORE_B64 != '' }}
+      HAS_SIGNING_STORE_PW: ${{ secrets.NEARCHAT_KEYSTORE_PASSWORD != '' }}
+      HAS_SIGNING_ALIAS: ${{ secrets.NEARCHAT_KEY_ALIAS != '' }}
+      HAS_SIGNING_KEY_PW: ${{ secrets.NEARCHAT_KEY_PASSWORD != '' }}
+      HAS_ALL_SIGNING_SECRETS: ${{ secrets.NEARCHAT_KEYSTORE_B64 != '' && secrets.NEARCHAT_KEYSTORE_PASSWORD != '' && secrets.NEARCHAT_KEY_ALIAS != '' && secrets.NEARCHAT_KEY_PASSWORD != '' }}
+    defaults:
+      run:
+        working-directory: android-app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Signing Secrets Configuration
+        run: |
+          if [ "$HAS_ALL_SIGNING_SECRETS" = "true" ]; then
+            echo "All 4 release signing secrets are configured."
+          elif [ "$HAS_SIGNING_B64" = "true" ] || [ "$HAS_SIGNING_STORE_PW" = "true" ] || [ "$HAS_SIGNING_ALIAS" = "true" ] || [ "$HAS_SIGNING_KEY_PW" = "true" ]; then
+            echo "::error::Incomplete signing secrets configuration. All 4 secrets must be set together: NEARCHAT_KEYSTORE_B64, NEARCHAT_KEYSTORE_PASSWORD, NEARCHAT_KEY_ALIAS, NEARCHAT_KEY_PASSWORD."
+            exit 1
+          else
+            echo "No release signing secrets configured; CI will enforce unsigned release APK/AAB compilation without marking artifacts as signed."
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 35 & Build Tools
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Validate Gradle Wrapper Integrity
+        run: |
+          test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.properties
+          test -s gradle/wrapper/gradle-wrapper.jar
+          unzip -tq gradle/wrapper/gradle-wrapper.jar
+          grep -q "gradle-8.9" gradle/wrapper/gradle-wrapper.properties
+          chmod +x gradlew
+          bash ./gradlew --version
+
+      - name: Run Android Lint
+        run: |
+          bash ./gradlew lintDebug --stacktrace
+          test -f app/build/reports/lint-results-debug.xml
+
+      - name: Upload Android Lint Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-lint-report
+          path: android-app/app/build/reports/lint-results-debug*
+
+      - name: Run Kotlin Unit Tests
+        run: |
+          bash ./gradlew testDebugUnitTest --stacktrace
+          test -d app/build/test-results/testDebugUnitTest
+
+      - name: Upload Unit Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            android-app/app/build/reports/tests/testDebugUnitTest/
+            android-app/app/build/test-results/testDebugUnitTest/
+
+      - name: Build Debug APK
+        run: |
+          bash ./gradlew assembleDebug --stacktrace
+          test -f app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nearchat-debug-apk
+          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Decode Release Keystore
+        if: ${{ env.HAS_ALL_SIGNING_SECRETS == 'true' }}
+        env:
+          NEARCHAT_KEYSTORE_B64: ${{ secrets.NEARCHAT_KEYSTORE_B64 }}
+        run: |
+          echo "$NEARCHAT_KEYSTORE_B64" | base64 --decode > app/release-keystore.jks
+          test -s app/release-keystore.jks
+
+      - name: Build Signed Release APK & AAB
+        if: ${{ env.HAS_ALL_SIGNING_SECRETS == 'true' }}
+        env:
+          NEARCHAT_KEYSTORE_PATH: release-keystore.jks
+          NEARCHAT_KEYSTORE_PASSWORD: ${{ secrets.NEARCHAT_KEYSTORE_PASSWORD }}
+          NEARCHAT_KEY_ALIAS: ${{ secrets.NEARCHAT_KEY_ALIAS }}
+          NEARCHAT_KEY_PASSWORD: ${{ secrets.NEARCHAT_KEY_PASSWORD }}
+        run: |
+          bash ./gradlew assembleRelease bundleRelease --stacktrace
+          test -f app/build/outputs/apk/release/app-release.apk
+          test -f app/build/outputs/bundle/release/app-release.aab
+
+      - name: Upload Signed Release Artifacts
+        if: ${{ env.HAS_ALL_SIGNING_SECRETS == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nearchat-signed-release
+          path: |
+            android-app/app/build/outputs/apk/release/app-release.apk
+            android-app/app/build/outputs/bundle/release/app-release.aab
+
+      - name: Cleanup Decoded Keystore
+        if: ${{ always() && env.HAS_ALL_SIGNING_SECRETS == 'true' }}
+        run: rm -f app/release-keystore.jks
+
+      - name: Build Unsigned Release APK & AAB (No Signing Secrets)
+        if: ${{ env.HAS_ALL_SIGNING_SECRETS != 'true' }}
+        run: |
+          bash ./gradlew assembleRelease bundleRelease --stacktrace
+          test -f app/build/outputs/apk/release/app-release-unsigned.apk
+          test -f app/build/outputs/bundle/release/app-release.aab
+
+      - name: Upload Unsigned Release Artifacts
+        if: ${{ env.HAS_ALL_SIGNING_SECRETS != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nearchat-unsigned-release
+          path: |
+            android-app/app/build/outputs/apk/release/app-release-unsigned.apk
+            android-app/app/build/outputs/bundle/release/app-release.aab
